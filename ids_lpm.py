@@ -247,18 +247,18 @@ class _ConeSolver:
     
 class IDSLearner:
     
-    def __init__(self):
-        self.rng = np.random.default_rng(42)          # optional seed for reproducibility
+    def __init__(self, seed=42, approximate_ids=False, fast_gaps=False):
+        self.rng = np.random.default_rng(seed)          # optional seed for reproducibility
+        self.approximate_ids = approximate_ids          # Equation (2) of paper
+        self.fast_gaps = fast_gaps                      # Equation (23) - section 5.1
        
     def choose_action(self, mu_t):
         """
         mu_t = [[a,b], p]
         """
-        x = self.rng.random() < mu_t.p
-        return 0
+        return mu_t.sample()
 
-
-    def ids_lpm(self, env, l, theta0, B, n, delta):
+    def ids_lpm(self, env, l=None, n=1000, delta=None):
         """
         
         env:
@@ -268,76 +268,186 @@ class IDSLearner:
         rho2: rho^2                     scalar >= 0
         n: number of rounds             natural
         """
+        
+        if l is None:
+            l = max(np.linalg.norm(M_a, 2) ** 2 for M_a in env.M)
+        
+        theta0 = env.theta0
+        B = env.B       
         assert(l > 0 and B > 0)
 
         d = env.d
         r = env.r
+        W = env.W
+        G, h = env.Theta.local_constraints(theta0)
+        if G is not None:
+            self.setup_cone_problem(G, h)
         m = env.m
         
-        theta = []
         
-        V_t = l*np.identity(d, dtype=np.float32)
-        inv_V_t = (1/l)*np.identity(d, dtype=np.float32)
-        leastsquares_term2 = l*theta0
+        V_t = l*np.identity(d, dtype=np.float64)
+        inv_V_t = (1/l)*np.identity(d, dtype=np.float64)
+        W_t = l*np.identity(r, dtype=np.float64)
         
-        W_t = l*np.identity(r, dtype=np.float32)
-        beta_const_in = logdet(W_t) - 2*math.log(1/delta)
+        leastsquares_term2 = np.zeros(r)
+        beta_const_in = r*math.log(l)
         beta_const_out = math.sqrt(l)*B
+        action_to_Ma_W = {}
         
-        action_to_Ma_cov = {}
-        action_to_Ma_cov_W = {}
-        
-        a_t = 0 # index to action
-        y_t = np.zeros(m, dtype=np.float32)
-        for t in range(n):
-            
-            leastsquares_term2 += env.M[a_t].T @ y_t
-            theta_t = inv_V_t*leastsquares_term2
-            theta.append(theta_t)
-            
-            # update V_t and W_t
-            if a_t not in action_to_Ma_cov:
-                action_to_Ma_cov[a_t] = env.M[a_t] @ env.M[a_t].T    
-                action_to_Ma_cov_W[a_t] = env.W.T @ action_to_Ma_cov[a_t] @ env.W
-            V_t = V_t + action_to_Ma_cov[a_t]
-            W_t = W_t + action_to_Ma_cov_W[a_t]
-            
-            beta_t_delta = env.rho*math.sqrt(logdet(W_t) - beta_const_in) + beta_const_out
-            # confidence set described by [theta_t, V_t, beta_t_delta] : center, projector matrix, radius
+        history = {"theta": [], "gaps": [], "actions": []}     
+                
+        for t in range(1, n + 1):
+            # 1) least squares estimate
+            inv_W_t = np.linalg.inv(W_t)
+            z_t = inv_W_t @ leastsquares_term2
+            if G is not None and np.any(G @ z_t > h):
+                z_t = self.project(z_t, W_t, G, h)      # estimate left Theta
+            theta_t = theta0 + W @ z_t
 
-            gap_estimates = self.compute_gap_estimates(env, theta_t, V_t, W_t, beta_t_delta) # TODO: for each action, find (b, theta) maximizing <Phi[b] - Phi[a], theta>
-            info_gain = [0 for _ in range(env.actions)] 
-            inv_V_t = np.inverse(V_t)
+            # 2) confidence set: center theta_t, shape W_t, radius beta_t_delta
+            delta_t = 1 / t**2 if delta is None else delta
+            log_term = logdet(W_t) - beta_const_in + 2 * math.log(1 / delta_t)
+            beta_t_delta = env.rho * math.sqrt(max(log_term, 0)) + beta_const_out
+
+            # 3) gap estimates and information gain
+            gap_estimates = self.compute_gap_estimates(env, theta_t, z_t, W_t, beta_t_delta, G, h)
+            info_gain = np.zeros(env.actions)
             for a in range(env.actions):
-                gap_estimates[a] = ...
-                info_gain[a] = (1/2)*logdet(np.identity(m) + self.M[a]*inv_V_t*self.M[a].T)
-                    
-            mu_t = self.ids_distribution(env.actions, gap_estimates, info_gain)
-            a_t = mu_t.sample()
-            y_t = env.observe(a_t)     
+                MW = env.M[a] @ W
+                info_gain[a] = 0.5 * logdet(np.identity(env.m) + MW @ inv_W_t @ MW.T)
 
- 
-    @staticmethod
-    def compute_info_gain(MW, L):
-        """I(a) = 1/2 logdet(1_m + (M_a W) W_t^{-1} (M_a W)^T), for all a."""
-        k, m, r = MW.shape
-        X = solve_triangular(L, MW.reshape(k * m, r).T, lower=True).T.reshape(k, m, r)
-        return 0.5 * np.linalg.slogdet(np.eye(m) + X @ np.transpose(X, (0, 2, 1)))[1]
+            # 4) sample an action from the IDS distribution and observe
+            mu_t = self.ids_distribution(env.actions, gap_estimates, info_gain)
+            a_t = self.choose_action(mu_t)
+            y_t = env.observe(a_t)
+
+            # 5) update W_t and the least squares term
+            if a_t not in action_to_Ma_W:
+                action_to_Ma_W[a_t] = env.M[a_t] @ W
+            MW = action_to_Ma_W[a_t]
+            W_t = W_t + MW.T @ MW
+            leastsquares_term2 += MW.T @ (y_t - env.M[a_t] @ theta0)
+
+            history["theta"].append(theta_t)
+            history["gaps"].append(gap_estimates)
+            history["actions"].append(a_t)
+
+        return history
+    
+    def project(self, z, W_t, G, h):
+        """Closest point to z (in the W_t norm) that satisfies G z <= h."""
+        L = np.linalg.cholesky(W_t)                     # W_t = L L^T
+        x = cp.Variable(len(z))
+        problem = cp.Problem(cp.Minimize(cp.sum_squares(L.T @ (x - z))), [G @ x <= h])
+        problem.solve(solver=cp.CLARABEL)
+        return x.value
     
  
-    def ids_distribution(self, actions, gap_estimates, info_gain) -> policy:
-        # approximation where we choose pair of two actions
-        gap = np.asarray(gap_estimates, np.float64)
-        info = np.asarray(info_gain, np.float64)
+    def setup_cone_problem(self, G, h):
+        """
+        max  g @ z   s.t.  ||L^T z - center|| <= beta,   G z <= h
+        Built once; only g, L, center and beta change between solves (much faster).
+        """
+        r = G.shape[1]
+        self.z_var = cp.Variable(r)
+        self.g_par = cp.Parameter(r)
+        self.LT_par = cp.Parameter((r, r))
+        self.center_par = cp.Parameter(r)
+        self.beta_par = cp.Parameter(nonneg=True)
+        constraints = [cp.norm(self.LT_par @ self.z_var - self.center_par) <= self.beta_par,
+                       G @ self.z_var <= h]
+        self.cone_problem = cp.Problem(cp.Maximize(self.g_par @ self.z_var), constraints)
         
-        if self.approximate_ids:
-            i,j = np.full(actions, greedy)
-        for a in range(actions):
-            for b in range(a + 1, actions):
-                ...
-         
-    def compute_gap_estimates(self, env, theta_t, V_t, beta):
-    
-    
-    
-    
+
+    def max_over_confidence_set(self, g, z_t, W_t, beta, G, h):
+        """max g @ (z - z_t) over the confidence set."""
+        direction = np.linalg.solve(W_t, g)
+        norm = math.sqrt(max(g @ direction, 0))         # ||g|| in the W_t^{-1} norm
+        ellipsoid_max = beta * norm                     # closed form, ignores Theta
+        if G is None or norm < TOL:
+            return ellipsoid_max
+
+        z_best = z_t + beta * direction / norm          # where the ellipsoid max is attained
+        if np.all(G @ z_best <= h + TOL):               # it lies in Theta: closed form is exact
+            return ellipsoid_max
+
+        L = np.linalg.cholesky(W_t)
+        scale = np.linalg.norm(g)                       # rescaling helps the solver
+        self.g_par.value = g / scale
+        self.LT_par.value = L.T
+        self.center_par.value = L.T @ z_t
+        self.beta_par.value = beta
+        try:
+            self.cone_problem.solve(solver=cp.CLARABEL)
+        except cp.SolverError:
+            return ellipsoid_max
+        if self.cone_problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+            return ellipsoid_max                        # still a valid upper bound
+        return min(scale * self.cone_problem.value - g @ z_t, ellipsoid_max)
+
+    def compute_gap(self, env, a, b, theta_t, z_t, W_t, beta, G, h):
+        """max_{theta in confidence set} <Phi[b] - Phi[a], theta>"""
+        diff = env.Phi[b] - env.Phi[a]
+        return diff @ theta_t + self.max_over_confidence_set(env.W.T @ diff, z_t, W_t, beta, G, h)
+
+    def compute_gap_estimates(self, env, theta_t, z_t, W_t, beta, G=None, h=None):
+        """For each action a, maximise over (b, theta) the value <Phi[b] - Phi[a], theta>."""
+        args = (theta_t, z_t, W_t, beta, G, h)
+        k = env.actions
+
+        def largest_gap(a):
+            best = 0.0                                          # value for b = a
+            for b in range(k):
+                diff = env.Phi[b] - env.Phi[a]
+                g = env.W.T @ diff
+                upper = diff @ theta_t + beta * math.sqrt(max(g @ np.linalg.solve(W_t, g), 0))
+                if b != a and upper > best:                     # otherwise b cannot improve
+                    best = max(best, self.compute_gap(env, a, b, *args))
+            return best
+
+        if not self.fast_gaps:
+            return np.array([largest_gap(a) for a in range(k)])
+
+        # Eq. (23): compare every action only with the empirically best action a_hat
+        a_hat = int(np.argmax(env.Phi @ theta_t))
+        delta_hat = largest_gap(a_hat)
+        gaps = np.zeros(k)
+        for a in range(k):
+            extra = self.compute_gap(env, a, a_hat, *args) if a != a_hat else 0.0
+            gaps[a] = max(delta_hat + extra, 0.0)
+        return gaps
+
+    def ids_distribution(self, actions, gap_estimates, info_gain) -> policy:
+        """Try pairs of actions and mix each pair optimally (Lemma 22)."""
+        greedy = int(np.argmin(gap_estimates))
+        if gap_estimates[greedy] <= 1e-8:               # nothing to lose: just play it
+            return policy(greedy, greedy, 1.0, self.rng)
+
+        first_actions = [greedy] if self.approximate_ids else range(actions)
+
+        best_ratio = np.inf
+        best_policy = policy(greedy, greedy, 1.0, self.rng)   # used if nothing is informative
+
+        for a in first_actions:
+            for b in range(actions):
+                # order the pair such that gap1 <= gap2
+                i, j = (a, b) if gap_estimates[a] <= gap_estimates[b] else (b, a)
+                gap1, gap2 = gap_estimates[i], gap_estimates[j]
+                info1, info2 = info_gain[i], info_gain[j]
+
+                # p = probability of the second action (j)
+                if info2 <= info1:
+                    p = 0.0
+                elif gap2 == gap1:
+                    p = 1.0
+                else:
+                    p = gap1 / (gap2 - gap1) - 2 * info1 / (info2 - info1)
+                    p = min(max(p, 0.0), 1.0)
+
+                gap = (1 - p) * gap1 + p * gap2
+                info = (1 - p) * info1 + p * info2
+                if info > 0 and gap**2 / info < best_ratio:
+                    best_ratio = gap**2 / info
+                    best_policy = policy(i, j, 1 - p, self.rng)   # 1 - p = probability of i
+
+        return best_policy
