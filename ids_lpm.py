@@ -220,7 +220,30 @@ class Environment:
         self._observations, self._rewards, self._regret, self._actions = [], [], [], []
         if seed is not None:
             self._rng = np.random.default_rng(seed)
+    
+    
+class _ConeSolver:
+    """max c.u  s.t. ||u|| <= radius, G u <= h.  Compiled once, re-solved with new data."""
 
+    def __init__(self, n_con, r):
+        self.u = cp.Variable(r)
+        self.c = cp.Parameter(r)
+        self.G = cp.Parameter((n_con, r))
+        self.h = cp.Parameter(n_con)
+        self.radius = cp.Parameter(nonneg=True)
+        self.problem = cp.Problem(cp.Maximize(self.c @ self.u),
+                                  [cp.norm(self.u) <= self.radius, self.G @ self.u <= self.h])
+
+    def solve(self, c, G, h, radius, fallback):
+        self.c.value, self.G.value, self.h.value, self.radius.value = c, G, h, radius
+        try:
+            self.problem.solve(solver=cp.CLARABEL)
+        except cp.SolverError:
+            return fallback
+        if self.problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+            return fallback                 # fallback = ellipsoid bound, still valid
+        return min(self.problem.value, fallback)
+    
     
 class IDSLearner:
     
