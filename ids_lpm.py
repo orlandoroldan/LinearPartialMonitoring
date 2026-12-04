@@ -1,9 +1,17 @@
 import typing
 import numpy as np
+from scipy.linalg import null_space, solve_triangular
+from scipy.optimize import linprog
 import math
+import cvxpy as cp
+
+TOL = 1e-9
 
 
 class policy:
+    """
+    Distribution mu on two actions.
+    """
     def __init__(self, seed = 42):
         self.a = -1
         self.b = -1
@@ -32,18 +40,103 @@ class ParameterSpace:
     """
     
     
-    def __init__(self, d):
+    def __init__(self, d, A=None, b=None, name="Rd"):
+        assert(name in ['Rd', 'equality', 'inequality'])
+
         self.d = d
-        self.A = None
-        self.b = None
-        self.name = "Rd"
-        
-    def __init__(self, d, A, b, name="equality"):
-        assert(name in ['equality', 'inequality'])
-        self.d = d
-        self.A = np.atleast_2d(np.asarray(A, float))
-        self.b = np.atleast_1d(np.asarray(b, float))
         self.name = name
+        self.A = self.b = None
+        if name != "Rd":
+            assert A is not None and b is not None, "A and b are required"
+            self.A = np.atleast_2d(np.asarray(A, float))
+            self.b = np.atleast_1d(np.asarray(b, float))
+            assert self.A.shape == (self.b.size, d)
+        
+        if name == "Rd":
+            self.W = np.eye(d)
+            self._theta0 = np.zeros(d)
+        
+        elif name == "equality":
+            self._theta0 = np.linalg.pinv(self.A) @ self.b
+            if not np.allclose(self.A @ self._point, self.b):
+                raise ValueError("A x = b has no solution")
+            self.W = null_space(self.A)
+            
+        elif name == "inequality":
+            x = cp.Variable(d)
+            prob = cp.Problem(cp.Minimize(cp.sum_squares(x)), [self.A @ x <= self.b])
+            prob.solve(solver=cp.CLARABEL)
+            if x.value is None:
+                raise ValueError("The polytope A x <= b is empty")
+            self._theta0 = x.value                               # point of Theta closest to 0
+            implicit = self._implicit_equalities()
+            self.W = null_space(self.A[implicit]) if implicit.any() else np.eye(d)
+                        
+        self.r = self.W.shape[1] # r <= d
+        if self.r == 0:
+            raise ValueError("Theta is a single point, there is nothing to learn")
+        
+        
+    def _implicit_equalities(self):
+        """Rows with a_i x = b_i on all of Theta (e.g. x <= 1 together with -x <= -1)."""
+        flags = np.zeros(self.b.size, dtype=bool)
+        for i, (a_i, b_i) in enumerate(zip(self.A, self.b)):
+            res = linprog(a_i, A_ub=self.A, b_ub=self.b, bounds=(None, None), method="highs")
+            flags[i] = res.status == 0 and res.fun >= b_i - 1e-9
+        return flags
+
+    def theta0(self):
+        """Default prior estimate: the point of Theta with the smallest norm."""
+        return self._theta0.copy()
+
+    def contains(self, theta, tol=1e-6):
+        """
+        Check whether theta is in Theta (parameter space)
+        """
+        if self.name == "Rd":
+            return True
+        if self.name == "equality":
+            return bool(np.all(np.abs(self.A @ theta - self.b) <= tol))
+        return bool(np.all(self.A @ theta <= self.b + tol))
+
+    def local_constraints(self, center):
+        """(G, h) such that  center + W z in Theta  <=>  G z <= h  (None if no inequalities)."""
+        if self.name != "inequality":
+            return None, None
+        G = self.A @ self.W
+        h = self.b - self.A @ center
+        keep = np.linalg.norm(G, axis=1) > 1e-10                # drop implicit equalities
+        if not keep.any():
+            return None, None
+        return G[keep], np.maximum(h[keep], 0.0)
+        
+    def sample(self, rng, center, B, burn_in=500):
+        """A random theta in Theta with ||theta - theta0|| <= B (center must lie in Theta)."""
+        G, h = self.local_constraints(center)
+        if G is None:                                           # uniform on an r-dim ball
+            z = rng.normal(size=self.r)
+            z *= B * rng.random() ** (1 / self.r) / np.linalg.norm(z)
+            return center + self.W @ z
+
+        # polytope intersected with the ball: hit-and-run started at an interior point
+        z, s = cp.Variable(self.r), cp.Variable()
+        cons = [G @ z + s * np.linalg.norm(G, axis=1) <= h, cp.norm(z) + s <= B]
+        cp.Problem(cp.Maximize(s), cons).solve(solver=cp.CLARABEL)
+        z = z.value
+        for _ in range(burn_in):
+            u = rng.normal(size=self.r)
+            u /= np.linalg.norm(u)
+            zu = z @ u
+            root = math.sqrt(max(zu**2 - z @ z + B**2, 0.0))
+            lo, hi = -zu - root, -zu + root
+            slope, slack = G @ u, h - G @ z
+            if np.any(slope > TOL):
+                hi = min(hi, np.min(slack[slope > TOL] / slope[slope > TOL]))
+            if np.any(slope < -TOL):
+                lo = max(lo, np.max(slack[slope < -TOL] / slope[slope < -TOL]))
+            if hi > lo:
+                z = z + rng.uniform(lo, hi) * u
+        return center + self.W @ z        
         
         
 class Environment:
@@ -66,25 +159,34 @@ class Environment:
 
         self.actions = actions
         self.Theta = Theta
+        self.W = Theta.W
+        
         
         self.Phi = np.asarray(Phi, dtype=np.float64)
         self.M = np.asarray(M, dtype=np.float64)
+        if self.M.ndim == 2:
+            self.M = self.M[:, None, :]
         
-        self.Phi = self.Phi / np.linalg.norm(self.Phi, 2, axis=1).max()
+        assert self.Phi.shape == (self.actions, self.d)
+        assert self.M.shape[0] == self.actions and self.M.shape[2] == self.d
+        
+        
+        self.Phi = self.Phi / max(np.linalg.norm(self.Phi, 2, axis=1).max(), TOL)
                     
         self.rho = rho
-
-
-        # Derived from Theta??
-        self.W = ...
-
+        self.B = B
         
         self.r, self.d = self.W.shape
         self.m = self.M.shape[1]
         
         self.theta0 = self.Theta.theta0()
-        self._theta_opt = self.Theta.opt() # sample from Theta         
-        self._reward_opt = self.Theta.reward_opt()
+        self._theta_opt = np.asarray(self.Theta.sample(self.rng, self.theta0, B), np.float64) # sample from Theta         
+        assert Theta.contains(self.theta0), "theta0 must lie in Theta"
+        assert Theta.contains(self._theta_opt), "theta_star must lie in Theta"
+        assert np.linalg.norm(self._theta_opt - self.theta0) <= B + 1e-6, \
+            "||theta_star - theta0|| exceeds B"
+        
+        self._reward_opt = np.max(self.Phi @ self._theta_opt)
         
         self._observations = []
         self._rewards = []
@@ -96,13 +198,10 @@ class Environment:
         # observation
         y = self.M[a] @ self._theta_opt + self.rng.normal(0.0, self.rho, size=self.m)  
         reward = self.Phi[a] @ self._theta_opt
-        regret = self._reward_opt - reward
-        
         self._observations.append(y)
         self._rewards.append(reward)
-        self._regret.append(regret)
+        self._regret.append(self._reward_opt - reward)
         self._actions.append(a)
-                
         return y
     
     def get_regret(self):
@@ -118,14 +217,12 @@ class Environment:
         return np.cumsum(self._regret)
     
     def reset(self, seed=None):
-        self._observations, self._regret, self._actions = [], [], []
+        self._observations, self._rewards, self._regret, self._actions = [], [], [], []
         if seed is not None:
             self._rng = np.random.default_rng(seed)
-    
-    
 
-   
-class Learner:
+    
+class IDSLearner:
     
     def __init__(self):
         self.rng = np.random.default_rng(42)          # optional seed for reproducibility
@@ -197,12 +294,27 @@ class Learner:
             y_t = env.observe(a_t)     
 
  
+    @staticmethod
+    def compute_info_gain(MW, L):
+        """I(a) = 1/2 logdet(1_m + (M_a W) W_t^{-1} (M_a W)^T), for all a."""
+        k, m, r = MW.shape
+        X = solve_triangular(L, MW.reshape(k * m, r).T, lower=True).T.reshape(k, m, r)
+        return 0.5 * np.linalg.slogdet(np.eye(m) + X @ np.transpose(X, (0, 2, 1)))[1]
+    
+ 
     def ids_distribution(self, actions, gap_estimates, info_gain) -> policy:
         # approximation where we choose pair of two actions
+        gap = np.asarray(gap_estimates, np.float64)
+        info = np.asarray(info_gain, np.float64)
+        
+        if self.approximate_ids:
+            i,j = np.full(actions, greedy)
         for a in range(actions):
             for b in range(a + 1, actions):
                 ...
          
     def compute_gap_estimates(self, env, theta_t, V_t, beta):
+    
+    
     
     
